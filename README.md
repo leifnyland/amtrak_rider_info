@@ -33,7 +33,22 @@ which only exists while you're connected to an Icomera train network. Off the tr
 
 ## Install
 
-**Before your trip** (the download and build need a normal internet connection):
+Do this **before your trip**, while you have a normal internet connection.
+
+### Option A: download (easiest)
+
+1. Download `TrainBar-x.y.z.zip` from the [latest release](https://github.com/leifnyland/amtrak_rider_info/releases/latest)
+   and double‑click it to unzip.
+2. Drag **TrainBar.app** into your **Applications** folder.
+3. The app isn't signed with a paid Apple developer certificate, so macOS blocks it the first time. Open
+   **Terminal** and run this once:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/TrainBar.app
+   ```
+   (Or try to open it, then go to System Settings → Privacy & Security and click **Open Anyway**.)
+4. Open TrainBar from Applications.
+
+### Option B: build from source
 
 ```bash
 # 1. Install Apple's compiler if you don't have it (a dialog pops up; click Install)
@@ -84,6 +99,8 @@ train's scheduled route · **grey pins** = stations.
   have signal.
 - **Train info lags.** Amtrak's public positions trail the real train by a few minutes, which is why
   auto‑detect can pick a nearby train. Typing the number fixes it.
+- **Closing the lid** pauses the app. When you reopen it, the gap is bridged with a straight line and that
+  distance is still counted (unless the gap is over 3 hours, which is treated as a new trip). Trip time keeps running.
 - **Trip average** counts stops: it's total distance ÷ time since the trip started. Press **End trip** when you
   arrive, so the next trip starts clean.
 

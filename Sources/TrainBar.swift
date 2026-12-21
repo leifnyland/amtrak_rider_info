@@ -215,7 +215,8 @@ final class TrainStore: ObservableObject {
     @Published var lastOK: Date?
     @Published var now = Date()
     @Published var trail: [CLLocationCoordinate2D] = []
-    @Published var maxSpeed = 0.0
+    @Published var maxSpeed = UserDefaults.standard.double(forKey: "maxSpeed")   // m/s, persisted per trip
+    var lastPointTime = UserDefaults.standard.double(forKey: "lastPointTime")      // unix s of trail.last
     // Trip totals (persisted; reset by "New trip"). Average includes stops: distance / wall-clock time.
     @Published var tripStart = UserDefaults.standard.double(forKey: "tripStart")   // unix s, 0 = not started
     @Published var tripDist = UserDefaults.standard.double(forKey: "tripDist")     // metres
@@ -251,6 +252,10 @@ final class TrainStore: ObservableObject {
         Task { while true { await pollAmtraker(); try? await Task.sleep(for: .seconds(60)) } }
         Task { while true { now = Date(); cacheMB = TileCache.sizeBytes >> 20; try? await Task.sleep(for: .seconds(1)) } }
         TileCache.io.async { TileCache.prune() }
+        // Save before the lid closes so nothing since the last periodic save is lost.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveTrail() }
+        }
     }
 
     func pollGPS() async {
@@ -260,11 +265,16 @@ final class TrainStore: ObservableObject {
         if f.speed > 5 { TileCache.prefetch(ahead: f) }
         let here = CLLocation(latitude: f.lat, longitude: f.lon)
         if tripStart == 0 { tripStart = Date().timeIntervalSince1970 }
+        let t = Date().timeIntervalSince1970
         if let l = trail.last {
             let d = here.distance(from: CLLocation(latitude: l.latitude, longitude: l.longitude))
             if d < 15 { return }
-            if d < 50_000 { tripDist += d }   // ignore GPS glitches / stale trail from another trip
+            // Gaps (lid closed / Wi-Fi down) count as a straight line if the implied speed is train-like
+            // (< 90 m/s ≈ 200 mph) and the gap is < 3 h (longer = probably a different trip). Else a GPS glitch.
+            let gap = lastPointTime > 0 ? t - lastPointTime : 0
+            if gap < 10_800, d < 90 * max(gap, 3) { tripDist += d }
         }
+        lastPointTime = t
         trail.append(f.coord)
         if trail.count > 20_000 { trail.removeFirst(trail.count - 20_000) }
         unsaved += 1
@@ -273,11 +283,13 @@ final class TrainStore: ObservableObject {
 
     func saveTrail() {
         unsaved = 0
-        UserDefaults.standard.set(tripStart, forKey: "tripStart"); UserDefaults.standard.set(tripDist, forKey: "tripDist")
+        let ud = UserDefaults.standard
+        ud.set(tripStart, forKey: "tripStart"); ud.set(tripDist, forKey: "tripDist")
+        ud.set(maxSpeed, forKey: "maxSpeed"); ud.set(lastPointTime, forKey: "lastPointTime")
         if let d = try? JSONEncoder().encode(trail.map { [$0.latitude, $0.longitude] }) { try? d.write(to: trailURL) }
     }
 
-    func clearTrail() { trail = []; tripStart = 0; tripDist = 0; maxSpeed = 0; saveTrail() }
+    func clearTrail() { trail = []; tripStart = 0; tripDist = 0; maxSpeed = 0; lastPointTime = 0; saveTrail() }
 
     /// Saves the current trip (if it went anywhere) to the Trips list, then starts a fresh one.
     func endTrip() {
