@@ -136,3 +136,8 @@ defaults delete local.trainbar
 
 Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) (ODbL). Train data from
 [Amtraker](https://amtraker.com). GPS from the onboard Icomera system.
+
+## License
+
+[MIT](LICENSE) © 2026 Leif Nyland. You may use, modify and redistribute this freely, including
+commercially, as long as you keep the copyright notice and license text with it.
