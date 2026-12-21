@@ -72,6 +72,19 @@ struct Lossy<T: Decodable>: Decodable {
     }
 }
 
+/// A finished trip. Trail is downsampled to ≤1,500 points (~35 KB), and at most 100 trips are kept.
+struct SavedTrip: Codable, Identifiable {
+    var id = UUID()
+    var start, end: Date
+    var distance: Double        // m
+    var maxSpeed: Double        // m/s
+    var train, from, to: String?
+    var points: [[Double]]      // [lat, lon]
+    var avg: Double { distance / max(1, end.timeIntervalSince(start)) }
+    var title: String { [from, to].compactMap { $0 }.joined(separator: " → ").nonEmpty ?? train ?? "Trip" }
+}
+extension String { var nonEmpty: String? { isEmpty ? nil : self } }
+
 // MARK: - Networking
 
 enum Feed {
@@ -213,9 +226,13 @@ final class TrainStore: ObservableObject {
     @AppStorage("trainNum") var trainNum = ""
     // Held here (not @State) because the SwiftUI @State macro plugin is absent on CLT-only toolchains.
     @Published var follow = true
+    @Published var tab = 0                       // 0 live, 1 trips
+    @Published var trips: [SavedTrip] = []
+    @Published var shownTrip: SavedTrip?         // saved trip drawn on the live map
+    var tripsURL: URL { Self.dir.appendingPathComponent("trips.json") }
     @Published var cacheMB = 0
 
-    static let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    nonisolated static let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("TrainBar")
     var trailURL: URL { Self.dir.appendingPathComponent("trail.json") }
     var stationsURL: URL { Self.dir.appendingPathComponent("stations.json") }
@@ -228,6 +245,7 @@ final class TrainStore: ObservableObject {
         if let d = try? Data(contentsOf: trailURL), let a = try? JSONDecoder().decode([[Double]].self, from: d) {
             trail = a.filter { $0.count == 2 }.map { .init(latitude: $0[0], longitude: $0[1]) }
         }
+        if let d = try? Data(contentsOf: tripsURL), let t = try? JSONDecoder().decode([SavedTrip].self, from: d) { trips = t }
         if let d = try? Data(contentsOf: stationsURL), let s = try? JSONDecoder().decode([String: Station].self, from: d) { stations = s }
         Task { while true { await pollGPS(); try? await Task.sleep(for: .seconds(3)) } }
         Task { while true { await pollAmtraker(); try? await Task.sleep(for: .seconds(60)) } }
@@ -260,6 +278,49 @@ final class TrainStore: ObservableObject {
     }
 
     func clearTrail() { trail = []; tripStart = 0; tripDist = 0; maxSpeed = 0; saveTrail() }
+
+    /// Saves the current trip (if it went anywhere) to the Trips list, then starts a fresh one.
+    func endTrip() {
+        if trail.count > 1, tripDist > 100 {
+            let step = max(1, trail.count / 1_500)
+            var pts = stride(from: 0, to: trail.count, by: step).map { [trail[$0].latitude, trail[$0].longitude] }
+            if let l = trail.last, step > 1 { pts.append([l.latitude, l.longitude]) }
+            let tn = train.map { "\($0.routeName ?? "Train") #\($0.trainNum ?? "?")" }
+            trips.insert(SavedTrip(start: Date(timeIntervalSince1970: tripStart > 0 ? tripStart : Date().timeIntervalSince1970),
+                                   end: Date(), distance: tripDist, maxSpeed: maxSpeed, train: tn,
+                                   from: nearestStation(trail.first!), to: nearestStation(trail.last!), points: pts), at: 0)
+            if trips.count > 100 { trips.removeLast(trips.count - 100) }
+            saveTrips()
+        }
+        clearTrail()
+    }
+
+    func deleteTrip(_ t: SavedTrip) { trips.removeAll { $0.id == t.id }; if shownTrip?.id == t.id { shownTrip = nil }; saveTrips() }
+    func saveTrips() { if let d = try? JSONEncoder().encode(trips) { try? d.write(to: tripsURL) } }
+
+    func nearestStation(_ c: CLLocationCoordinate2D) -> String? {
+        let p = CLLocation(latitude: c.latitude, longitude: c.longitude)
+        let best = stations.values.min { p.distance(from: CLLocation(latitude: $0.lat, longitude: $0.lon)) < p.distance(from: CLLocation(latitude: $1.lat, longitude: $1.lon)) }
+        guard let b = best, p.distance(from: CLLocation(latitude: b.lat, longitude: b.lon)) < 5_000 else { return nil }
+        return b.name ?? b.code
+    }
+
+    /// Writes a GPX track to ~/Downloads and reveals it in Finder.
+    func exportGPX(_ t: SavedTrip) {
+        let pts = t.points.map { "<trkpt lat=\"\($0[0])\" lon=\"\($0[1])\"/>" }.joined(separator: "\n")
+        let name = t.title.replacingOccurrences(of: "\"", with: "'")
+        let gpx = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <gpx version="1.1" creator="TrainBar" xmlns="http://www.topografix.com/GPX/1/1">
+        <metadata><name>\(name)</name><time>\(ISO8601DateFormatter().string(from: t.start))</time></metadata>
+        <trk><name>\(name)</name><trkseg>
+        \(pts)
+        </trkseg></trk></gpx>
+        """
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmm"
+        let u = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].appendingPathComponent("TrainBar-\(f.string(from: t.start)).gpx")
+        if (try? gpx.write(to: u, atomically: true, encoding: .utf8)) != nil { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+    }
 
     func pollAmtraker() async {
         if stations.isEmpty, let d = try? await Feed.data("https://api-v3.amtraker.com/v3/stations", timeout: 10),
@@ -355,6 +416,9 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 10) {
+            Picker("", selection: $store.tab) { Text("Live").tag(0); Text("Trips (\(store.trips.count))").tag(1) }
+                .pickerStyle(.segmented).labelsHidden()
+            if store.tab == 1 { TripsView(store: store, kmh: kmh) } else {
             HStack(alignment: .firstTextBaseline) {
                 Text(store.online ? String(Int(((store.fix?.speed ?? 0) * (kmh ? 3.6 : 2.23694)).rounded())) : "—")
                     .font(.system(size: 56, weight: .bold, design: .rounded)).monospacedDigit()
@@ -379,7 +443,13 @@ struct ContentView: View {
                     Text("© OpenStreetMap contributors").font(.system(size: 9)).foregroundStyle(.black)
                         .padding(.horizontal, 3).background(.white.opacity(0.75))
                 }
+                .overlay(alignment: .topLeading) {
+                    if let t = store.shownTrip {
+                        Button("Hide \(t.title) ✕") { store.shownTrip = nil }.controlSize(.small).padding(6)
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
             HStack(spacing: 8) {
                 Text(store.lastOK.map { "\(Int(store.now.timeIntervalSince($0))) s ago" } ?? "No data").font(.caption)
                     .foregroundStyle(store.online ? Color.secondary : Color.red)
@@ -394,12 +464,12 @@ struct ContentView: View {
                     Divider()
                     Button("Clear map cache") { TileCache.clear() }
                 }.menuStyle(.borderlessButton).fixedSize()
-                Button("New trip") { store.clearTrail() }
+                Button("End trip") { store.endTrip() }.help("Save this trip to Trips and start a new one")
                 Button("Quit") { store.saveTrail(); NSApp.terminate(nil) }
             }.controlSize(.small)
         }
         .padding(12)
-        .frame(width: 380, height: 600)
+        .frame(width: 380, height: 630)
     }
 
     var trainCard: some View {
@@ -423,28 +493,67 @@ struct ContentView: View {
 
 }
 
+struct TripsView: View {
+    @ObservedObject var store: TrainStore
+    let kmh: Bool
+    var body: some View {
+        if store.trips.isEmpty {
+            VStack(spacing: 6) {
+                Spacer()
+                Image(systemName: "tram").font(.largeTitle).foregroundStyle(.secondary)
+                Text("No saved trips yet").font(.headline)
+                Text("Press End trip when you arrive to save the trip here.").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+            }.frame(maxWidth: .infinity)
+        } else {
+            ScrollView {
+                VStack(spacing: 8) { ForEach(store.trips) { row($0) } }
+            }
+        }
+    }
+
+    func row(_ t: SavedTrip) -> some View {
+        let dist = kmh ? String(format: "%.0f km", t.distance / 1000) : String(format: "%.0f mi", t.distance / 1609.34)
+        let dur = Int(t.end.timeIntervalSince(t.start))
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(t.title).font(.subheadline.bold()).lineLimit(1)
+            Text([t.train, t.start.formatted(date: .abbreviated, time: .shortened)].compactMap { $0 }.joined(separator: " · "))
+                .font(.caption).foregroundStyle(.secondary)
+            Text("\(dist) · \(dur / 3600)h \(dur % 3600 / 60)m · avg \(speedText(t.avg, kmh: kmh)) · max \(speedText(t.maxSpeed, kmh: kmh))")
+                .font(.caption).monospacedDigit()
+            HStack {
+                Button("Show on map") { store.shownTrip = t; store.follow = false; store.tab = 0 }
+                Button("Export GPX") { store.exportGPX(t) }
+                Spacer()
+                Button(role: .destructive) { store.deleteTrip(t) } label: { Image(systemName: "trash") }
+            }.controlSize(.small)
+        }
+        .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.1)))
+    }
+}
+
 // MARK: - Map (MKMapView: SwiftUI Map can't take a custom cached tile overlay)
 
-/// Scroll (trackpad or wheel) and pinch both zoom around the centre; drag still pans.
-/// Zooming about the centre keeps Follow on (only centre shifts count as a user pan).
+/// Scroll (trackpad or wheel) zooms around the centre; drag still pans.
+/// Zooming about the centre keeps Follow on.
 final class ZoomMapView: MKMapView {
     override func scrollWheel(with e: NSEvent) {
         let dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY : e.scrollingDeltaY * 8
         if dy != 0 { zoom(by: exp(-dy * 0.01)) }          // scroll up = zoom in
     }
-    // MKMapView's internal recognisers swallow trackpad pinches before magnify(with:), so add our own.
-    private var lastMag: CGFloat = 0
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        let g = NSMagnificationGestureRecognizer(target: self, action: #selector(pinch(_:)))
-        g.delaysMagnificationEvents = false
-        addGestureRecognizer(g)
-    }
-    required init?(coder: NSCoder) { super.init(coder: coder) }
-    @objc func pinch(_ g: NSMagnificationGestureRecognizer) {
-        if g.state == .began { lastMag = 0 }
-        let d = g.magnification - lastMag; lastMag = g.magnification
-        zoom(by: 1 / max(0.2, 1 + d))
+    /// Region-change callbacks can't tell our own recentring from a user drag, so watch raw mouse drags
+    /// over the map: a real drag is the only thing that turns Follow off.
+    var onUserPan: (() -> Void)?
+    private var monitor: Any?
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
+        guard window != nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDragged) { [weak self] e in
+            if let self, e.window === self.window, self.bounds.contains(self.convert(e.locationInWindow, from: nil)) { self.onUserPan?() }
+            return e
+        }
     }
     func zoom(by f: Double) {
         var r = region
@@ -462,6 +571,8 @@ struct MapView: NSViewRepresentable {
     func makeNSView(context: Context) -> MKMapView {
         let m = ZoomMapView()
         m.delegate = context.coordinator
+        let co = context.coordinator
+        m.onUserPan = { [weak co] in co?.userPanned() }
         m.showsZoomControls = true; m.showsCompass = true; m.showsScale = true
         m.addOverlay(TileCache(), level: .aboveLabels)
         let c = store.fix?.coord ?? .init(latitude: 38.9, longitude: -77.03)
@@ -474,14 +585,15 @@ struct MapView: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, MKMapViewDelegate {
         let store: TrainStore
         let me = MKPointAnnotation()
-        var trailLine: MKPolyline?, routeLine: MKPolyline?
+        var trailLine: MKPolyline?, routeLine: MKPolyline?, savedLine: MKPolyline?, savedID: UUID?
         var trailCount = -1, routeKey = "", stationKey = ""
         var stationPins: [MKPointAnnotation] = []
-        var ours = false, lastCenter: CLLocationCoordinate2D?, wasFollowing = false
+        var wasFollowing = false
 
         init(_ s: TrainStore) { store = s }
 
-        func move(_ m: MKMapView, to r: MKCoordinateRegion) { ours = true; m.setRegion(r, animated: false); ours = false }
+        func move(_ m: MKMapView, to r: MKCoordinateRegion) { m.setRegion(r, animated: false) }
+        func userPanned() { if store.follow { store.follow = false }; wasFollowing = false }
 
         /// Diff-updates overlays/annotations; recentres only on drift (each camera jump cancels tile loads).
         func sync(_ m: MKMapView) {
@@ -505,6 +617,16 @@ struct MapView: NSViewRepresentable {
                 stationPins = st.map { s in let a = MKPointAnnotation(); a.coordinate = .init(latitude: s.lat, longitude: s.lon); a.title = s.name ?? s.code; return a }
                 m.addAnnotations(stationPins)
             }
+            if store.shownTrip?.id != savedID {
+                savedID = store.shownTrip?.id
+                if let l = savedLine { m.removeOverlay(l); savedLine = nil }
+                if let t = store.shownTrip, t.points.count > 1 {
+                    let c = t.points.map { CLLocationCoordinate2D(latitude: $0[0], longitude: $0[1]) }
+                    let l = MKPolyline(coordinates: c, count: c.count); l.title = "saved"
+                    m.addOverlay(l, level: .aboveLabels); savedLine = l
+                    m.setVisibleMapRect(l.boundingMapRect, edgePadding: NSEdgeInsets(top: 30, left: 20, bottom: 20, right: 20), animated: false)
+                }
+            }
             guard let f = store.fix else { return }
             me.coordinate = f.coord
             if m.annotations.first(where: { $0 === me }) == nil { m.addAnnotation(me) }
@@ -513,24 +635,18 @@ struct MapView: NSViewRepresentable {
                 let spanM = m.region.span.latitudeDelta * 111_000
                 let off = CLLocation(latitude: m.centerCoordinate.latitude, longitude: m.centerCoordinate.longitude)
                     .distance(from: CLLocation(latitude: f.lat, longitude: f.lon))
-                if !wasFollowing || off > spanM * 0.2 { move(m, to: MKCoordinateRegion(center: f.coord, span: m.region.span)) }
+                // Glide to the train on (nearly) every fix; tiles are disk-cached so recentring is cheap now.
+                if !wasFollowing { move(m, to: MKCoordinateRegion(center: f.coord, span: m.region.span)) }
+                else if off > spanM * 0.02 { m.setCenter(f.coord, animated: true) }
             }
             wasFollowing = store.follow
-        }
-
-        func mapView(_ m: MKMapView, regionDidChangeAnimated animated: Bool) {
-            // A user drag moves the centre; zoom buttons keep it. So: unexpected centre shift ⇒ stop following.
-            let c = m.centerCoordinate
-            defer { lastCenter = c }
-            guard !ours, store.follow, let l = lastCenter else { return }
-            let moved = CLLocation(latitude: l.latitude, longitude: l.longitude).distance(from: CLLocation(latitude: c.latitude, longitude: c.longitude))
-            if moved > m.region.span.latitudeDelta * 111_000 * 0.05 { store.follow = false; wasFollowing = false }
         }
 
         func mapView(_ m: MKMapView, rendererFor o: MKOverlay) -> MKOverlayRenderer {
             if let t = o as? MKTileOverlay { return MKTileOverlayRenderer(tileOverlay: t) }
             guard let p = o as? MKPolyline else { return MKOverlayRenderer(overlay: o) }
             let r = MKPolylineRenderer(polyline: p)
+            if p.title == "saved" { r.strokeColor = .systemPurple; r.lineWidth = 4; return r }
             if p.title == "route" { r.strokeColor = .systemGray; r.lineWidth = 3; r.lineDashPattern = [6, 4] }
             else { r.strokeColor = .systemBlue; r.lineWidth = 4 }
             return r

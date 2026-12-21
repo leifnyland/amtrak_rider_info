@@ -5,6 +5,7 @@ A small macOS menu-bar app for train passengers. Connect to the train's Wi‑Fi 
 - **Current speed** in the menu bar (mph or km/h), from the train's own GPS
 - **Heading, altitude, GPS satellite count, top speed**
 - **Trip stats**: distance travelled, elapsed time, average speed (stops included)
+- **Trip history**: press **End trip** to save a trip, then view it on the map later or export it as GPX
 - **Train info** (Amtrak): route name, train number, destination, next stop and ETA, on‑time status
 - **Map** with your live position, the track you've covered, the train's route and nearby stations,
   which **keeps working in dead zones** using map tiles cached on disk
@@ -64,10 +65,11 @@ A tram icon 🚊 appears in the menu bar (there's no Dock icon). Click it to ope
 |---|---|
 | **mph / km/h** | Display units |
 | **Train #** | Leave empty to auto‑detect your train. If it guesses wrong (busy corridors like DC–NYC), type your train number, e.g. `80` for the northbound Carolinian. **Clear it after your trip.** |
-| Map: **scroll** or **+ / −** | Zoom (pinch on a trackpad too). Drag to pan. |
+| Map: **scroll** or **+ / −** | Zoom (two-finger scroll on a trackpad, or mouse wheel). Drag to pan. |
 | **Follow** | Keep the map centred on the train. Dragging the map turns it off; tick it to snap back. |
 | **Cache N MB** | Map cache size limit (50 / 100 / 250 MB) and **Clear map cache** |
-| **New trip** | Resets trail, distance, trip time, average and top speed |
+| **End trip** | Saves the trip to the **Trips** tab (route, train, distance, time, average/top speed), then starts a fresh one |
+| **Trips** tab | Saved trips: **Show on map** (purple line), **Export GPX** (to Downloads, opens in Google Earth, Strava, etc.), 🗑 delete |
 | **Quit** | Quits the app (it saves your trail first) |
 
 Map legend: **red arrow** = you · **blue line** = where you've been · **grey dashed line** = the
@@ -82,8 +84,8 @@ train's scheduled route · **grey pins** = stations.
   have signal.
 - **Train info lags.** Amtrak's public positions trail the real train by a few minutes, which is why
   auto‑detect can pick a nearby train. Typing the number fixes it.
-- **Trip average** counts stops: it's total distance ÷ time since the trip started. Press **New trip** at boarding
-  for a clean number.
+- **Trip average** counts stops: it's total distance ÷ time since the trip started. Press **End trip** when you
+  arrive, so the next trip starts clean.
 
 ## Troubleshooting
 
@@ -110,7 +112,7 @@ train's scheduled route · **grey pins** = stations.
 | Data | Location | Size |
 |---|---|---|
 | Map tiles | `~/Library/Caches/TrainBar/` | ≤ the limit you set (default 100 MB). The least recently used tiles are deleted first. |
-| Trail + station list | `~/Library/Application Support/TrainBar/` | < 1 MB |
+| Trail, station list, saved trips | `~/Library/Application Support/TrainBar/` | ~1 MB, plus ~35 KB per saved trip (max 100 trips, ~3.5 MB) |
 | Settings + trip totals | `defaults read local.trainbar` | a few bytes |
 
 Uninstall completely:
